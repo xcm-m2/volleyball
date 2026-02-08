@@ -1,0 +1,27 @@
+# ===== deep learning weights & checkpoints =====
+checkpoints/
+YOLOX_outputs/
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.h5
+
+# ===== datasets =====
+data/
+datasets/
+
+# ===== outputs & debug =====
+output/
+debug_images/
+runs/
+logs/
+
+# ===== build & cache =====
+build/
+__pycache__/
+*.pyc
+*.log
+
+# ===== system =====
+.DS_Store
