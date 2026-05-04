@@ -33,6 +33,14 @@ class STrack(BaseTrack):
         self.times = []
         self.alpha = 0.9
 
+        # 号码机制
+        # track 端：jersey_number 是当前估计号码，number_conf 是累积置信度，number_votes 是 {num: cum_conf}
+        # detection 端：jersey_number + conf（matching.number_penalty_matrix 读 det.conf）
+        self.jersey_number = None
+        self.number_conf = 0.0
+        self.number_votes = {}
+        self.conf = 0.0
+
     def update_features(self, feat):
         feat /= np.linalg.norm(feat)
         self.curr_feat = feat
@@ -41,6 +49,15 @@ class STrack(BaseTrack):
         else:
             self.smooth_feat = self.alpha * self.smooth_feat + (1 - self.alpha) * feat
         self.smooth_feat /= np.linalg.norm(self.smooth_feat)
+
+    def merge_jersey(self, num, conf):
+        """置信度加权投票，更新当前 jersey_number。"""
+        if num is None or conf is None or conf <= 0:
+            return
+        self.number_votes[num] = self.number_votes.get(num, 0.0) + float(conf)
+        best_num, best_conf = max(self.number_votes.items(), key=lambda kv: kv[1])
+        self.jersey_number = best_num
+        self.number_conf = best_conf
 
     def predict(self):
         mean_state = self.mean.copy()
@@ -95,6 +112,9 @@ class STrack(BaseTrack):
         self.frame_id = frame_id
         self.start_frame = frame_id
 
+        # 把首帧 OCR 结果计入投票
+        self.merge_jersey(self.jersey_number, self.conf)
+
     def re_activate(self, new_track, frame_id, new_id=False):
 
         self.mean, self.covariance = self.kalman_filter.update(self.mean, self.covariance, self.tlwh_to_xywh(new_track.tlwh))
@@ -111,6 +131,9 @@ class STrack(BaseTrack):
         if new_id:
             self.track_id = self.next_id()
         self.score = new_track.score
+
+        self.merge_jersey(getattr(new_track, 'jersey_number', None),
+                          getattr(new_track, 'conf', 0.0))
 
     def update(self, new_track, frame_id):
         """
@@ -137,6 +160,9 @@ class STrack(BaseTrack):
 
         self.score = new_track.score
 
+        self.merge_jersey(getattr(new_track, 'jersey_number', None),
+                          getattr(new_track, 'conf', 0.0))
+
     @property
     def tlwh(self):
         """Get current position in bounding box format `(top left x, top left y,
@@ -156,7 +182,7 @@ class STrack(BaseTrack):
         ret = self.tlwh.copy()
         ret[2:] += ret[:2]
         return ret
-    
+
     @property
     def last_tlbr(self):
         ret = self.last_tlwh.copy()
@@ -233,13 +259,14 @@ class Deep_EIoU(object):
         self.proximity_thresh = args.proximity_thresh
         self.appearance_thresh = args.appearance_thresh
 
-    def update(self, output_results, embedding):
-        
+    def update(self, output_results, embedding, frame_img=None):
+
         '''
         output_results : [x1,y1,x2,y2,score] type:ndarray
         embdding : [emb1,emb2,...] dim:512
+        frame_img : 当前帧 BGR 图像，用于号码识别（可选）
         '''
-        
+
         self.frame_id += 1
         activated_starcks = []
         refind_stracks = []
@@ -255,7 +282,7 @@ class Deep_EIoU(object):
                 bboxes = output_results[:, :4]  # x1y1x2y2
             else:
                 raise ValueError('Wrong detection size {}'.format(output_results.shape[1]))
-                
+
 
             # Remove bad detections
             lowest_inds = scores > self.track_low_thresh
@@ -266,7 +293,7 @@ class Deep_EIoU(object):
             remain_inds = scores > self.args.track_high_thresh
             dets = bboxes[remain_inds]
             scores_keep = scores[remain_inds]
-            
+
             if self.args.with_reid:
                 embedding = embedding[lowest_inds]
                 features_keep = embedding[remain_inds]
@@ -276,7 +303,7 @@ class Deep_EIoU(object):
             scores = []
             dets = []
             scores_keep = []
-            features_keep = []      
+            features_keep = []
 
         if len(dets) > 0:
             '''Detections'''
@@ -288,6 +315,27 @@ class Deep_EIoU(object):
                               (tlbr, s) in zip(dets, scores_keep)]
         else:
             detections = []
+
+        # === 号码识别：仅对高分检测 ===
+        if frame_img is not None and len(detections) > 0:
+            from tracker.number_pipeline import recognize_number_v2, save_intermediate
+            save_root = getattr(self, 'save_root', None)
+            for det in detections:
+                try:
+                    res = recognize_number_v2(frame_img, det.tlwh, self.frame_id,
+                                              save_root=save_root)
+                except Exception as e:
+                    print(f"[Number OCR] frame {self.frame_id} err: {e}")
+                    continue
+                if res is None:
+                    continue
+                text, conf, intermediate = res
+                if text is not None and conf is not None:
+                    det.jersey_number = text
+                    det.conf = float(conf)
+                # 如需保存中间可视化，取消下面注释（track_id 此时还没有，用 'det' 占位）
+                # if save_root is not None and intermediate is not None:
+                #     save_intermediate(intermediate, 'det', self.frame_id, save_root)
 
         ''' Add newly detected tracklets to tracked_stracks'''
         unconfirmed = []
@@ -307,7 +355,7 @@ class Deep_EIoU(object):
         expand_scale_step = 0.1
 
         for iteration in range(num_iteration):
-            
+
             cur_expand_scale = init_expand_scale + expand_scale_step*iteration
 
             ious_dists = matching.eiou_distance(strack_pool, detections, cur_expand_scale)
@@ -321,6 +369,12 @@ class Deep_EIoU(object):
             else:
                 dists = ious_dists
 
+            # === 号码代价加成（仅 Step 2 高分关联）===
+            num_dists = matching.number_penalty_matrix(strack_pool, detections,
+                                                      lambda_num=1.0,
+                                                      eiou_dists=ious_dists)
+            dists = dists + num_dists
+
             matches, u_track, u_detection = matching.linear_assignment(dists, thresh=self.args.match_thresh)
 
             for itracked, idet in matches:
@@ -332,7 +386,7 @@ class Deep_EIoU(object):
                 else:
                     track.re_activate(det, self.frame_id, new_id=False)
                     refind_stracks.append(track)
-            
+
             strack_pool = [strack_pool[i] for i in u_track if strack_pool[i].state == TrackState.Tracked]
             detections = [detections[i] for i in u_detection]
 

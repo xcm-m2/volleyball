@@ -48,6 +48,81 @@ def linear_assignment(cost_matrix, thresh):
     matches = np.asarray(matches)
     return matches, unmatched_a, unmatched_b
 
+# def number_penalty_matrix(tracks, detections, lambda_num=1.0):
+#     """
+#     构建号码惩罚矩阵 (M_tracks x N_detections)
+#     - 号码一致: penalty = -0.3
+#     - 号码冲突: penalty = +0.5  
+#     - 任一未知: penalty = 0.0
+#     """
+#     cost = np.zeros((len(tracks), len(detections)), dtype=np.float32)
+#     for i, track in enumerate(tracks):
+#         t_num = getattr(track, 'jersey_number', None)
+#         if t_num is None:
+#             continue
+#         for j, det in enumerate(detections):
+#             d_num = getattr(det, 'jersey_number', None)
+#             d_conf = getattr(det, 'conf', None)
+#             if d_num is None or d_conf < 0.995:
+#                 continue
+#             if t_num == d_num:
+#                 cost[i, j] = -0.3
+#             else:
+#                 cost[i, j] = 0.5
+#     return cost * lambda_num
+
+def number_penalty_matrix(tracks, detections, lambda_num=1.0, eiou_dists=None):
+    """
+    软代价号码惩罚矩阵 (M_tracks x N_detections)
+    
+    置信度软阈值: d_conf > 0.7 才纳入计算
+    - 号码一致: reward = -(d_conf - 0.7) / 0.295 * 0.3   (最大 -0.3)
+    - 号码冲突: penalty = +(d_conf - 0.7) / 0.295 * 0.5  (最大 +0.5)
+    - 任一未知或 conf<=0.7: 0.0
+    
+    若传入 eiou_dists，当该 (track, det) 对 EIoU 很高 (cost<0.4, 即 IoU>0.6)
+    时，说明空间匹配极稳定，将号码影响缩小 50%，避免干扰正确跟踪。
+    """
+    cost = np.zeros((len(tracks), len(detections)), dtype=np.float32)
+    SOFT_THRESH = 0.7
+    MAX_CONF    = 0.995   # 归一化上限（达到最大 reward/penalty）
+    MAX_REWARD  = 0.3
+    MAX_PENALTY = 0.5
+    scale = MAX_CONF - SOFT_THRESH  # 0.295
+    import os
+    valid_numbers_str = os.environ.get('VALID_NUMBERS', '1,"1"')
+    valid_numbers = eval('{' + valid_numbers_str + '}')
+
+    for i, track in enumerate(tracks):
+        t_num = getattr(track, 'jersey_number', None)
+        if t_num is None:
+            continue
+        for j, det in enumerate(detections):
+            d_num  = getattr(det, 'jersey_number', None)
+            d_conf = getattr(det, 'conf', 0.0) or 0.0
+            if d_num is None or d_conf <= SOFT_THRESH:
+                continue
+            if d_num not in valid_numbers:
+                print(f"[valid_numbers]d_num not in valid_numbers: {d_num}")
+                continue
+            # 软置信度权重，clamp 到 [0, 1]
+            w = min((d_conf - SOFT_THRESH) / scale, 1.0)
+
+            if t_num == d_num:
+                delta = -w * MAX_REWARD
+            else:
+                delta = w * MAX_PENALTY
+
+            # Strategy 1: EIoU 很高时（空间稳定），缩小号码影响
+            if eiou_dists is not None:
+                eiou_cost = eiou_dists[i, j]   # 1 - EIoU
+                if eiou_cost < 0.4:             # EIoU > 0.6，跟踪极稳定
+                    delta *= 0.5
+
+            cost[i, j] = delta
+
+    return cost * lambda_num
+
 def ious(atlbrs, btlbrs):
     """
     Compute cost based on IoU

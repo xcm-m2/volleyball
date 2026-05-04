@@ -22,6 +22,7 @@ import torchvision.transforms as T
 
 
 IMAGE_EXT = [".jpg", ".jpeg", ".webp", ".bmp", ".png"]
+VIDEO_EXT = [".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv", ".m4v", ".mpeg", ".mpg"]
 
 
 def make_parser():
@@ -30,7 +31,7 @@ def make_parser():
     parser.add_argument("-n", "--name", type=str, default=None, help="model name")
 
     parser.add_argument(
-        "--path", default="../demo.mp4", help="path to images or video"
+        "--path", default="../demo.mp4", help="path to a video file or a folder containing videos"
     )
     parser.add_argument(
         "--save_result",
@@ -90,7 +91,7 @@ def make_parser():
     parser.add_argument("--mot20", dest="mot20", default=False, action="store_true", help="test mot20.")
 
     # reid args
-    parser.add_argument("--with-reid", dest="with_reid", default=True, action="store_true", help="use Re-ID flag.")
+    parser.add_argument("--with-reid", dest="with_reid", default=False, action="store_true", help="use Re-ID flag.")
     parser.add_argument('--proximity_thresh', type=float, default=0.5, help='threshold for rejecting low overlap reid matches')
     parser.add_argument('--appearance_thresh', type=float, default=0.25, help='threshold for rejecting low appearance similarity reid matches')
     return parser
@@ -105,6 +106,18 @@ def get_image_list(path):
             if ext in IMAGE_EXT:
                 image_names.append(apath)
     return image_names
+
+
+def get_video_list(path):
+    video_names = []
+    for filename in os.listdir(path):
+        apath = osp.join(path, filename)
+        if not osp.isfile(apath):
+            continue
+        ext = osp.splitext(apath)[1].lower()
+        if ext in VIDEO_EXT:
+            video_names.append(apath)
+    return sorted(video_names)
 
 
 def write_results(filename, results):
@@ -179,20 +192,22 @@ class Predictor(object):
             )
         return outputs, img_info
 
-def imageflow_demo(predictor, extractor, vis_folder, current_time, args):
-    cap = cv2.VideoCapture(args.path)
+def imageflow_demo(predictor, extractor, vis_folder, current_time, args, video_path):
+    cap = cv2.VideoCapture(video_path)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))  # float
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))  # float
     fps = cap.get(cv2.CAP_PROP_FPS)
     timestamp = time.strftime("%Y_%m_%d_%H_%M_%S", current_time)
-    save_folder = osp.join(vis_folder, timestamp)
+    video_stem = osp.splitext(osp.basename(video_path))[0]
+    save_folder = osp.join(vis_folder, timestamp, video_stem)
     os.makedirs(save_folder, exist_ok=True)
-    save_path = osp.join(save_folder, args.path.split("/")[-1])
+    save_path = osp.join(save_folder, osp.basename(video_path))
     logger.info(f"video save_path is {save_path}")
     vid_writer = cv2.VideoWriter(
         save_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (int(width), int(height))
     )
     tracker = Deep_EIoU(args, frame_rate=30)
+    tracker.save_root = save_folder
     timer = Timer()
     frame_id = 0
     results = []
@@ -211,7 +226,7 @@ def imageflow_demo(predictor, extractor, vis_folder, current_time, args):
                 cropped_imgs = [frame[max(0,int(y1)):min(height,int(y2)),max(0,int(x1)):min(width,int(x2))] for x1,y1,x2,y2,_,_,_ in det]
                 embs = extractor(cropped_imgs)
                 embs = embs.cpu().detach().numpy()
-                online_targets = tracker.update(det, embs)
+                online_targets = tracker.update(det, embs, frame_img=frame)
                 online_tlwhs = []
                 online_ids = []
                 online_scores = []
@@ -229,6 +244,27 @@ def imageflow_demo(predictor, extractor, vis_folder, current_time, args):
                 online_im = plot_tracking(
                     img_info['raw_img'], online_tlwhs, online_ids, frame_id=frame_id + 1, fps=1. / timer.average_time
                 )
+                # # 新增代码开始
+                # # 收集 ID 和 Jersey Number
+                id_number_map = []
+                for t in online_targets:
+                    if t.jersey_number is not None:
+                        id_number_map.append((t.track_id, t.jersey_number))
+
+                id_number_map.sort(key=lambda x: x[0])
+
+                text_scale = 2
+                text_thickness = 2
+                line_height = 40
+                start_x = width - 300
+                start_y = 50
+
+                cv2.putText(online_im, "ID : Number", (start_x, start_y), cv2.FONT_HERSHEY_PLAIN, text_scale, (0, 0, 255), text_thickness)
+
+                for i, (tid, num) in enumerate(id_number_map):
+                    y = start_y + (i + 1) * line_height
+                    text = f"{tid} : {num}"
+                    cv2.putText(online_im, text, (start_x, y), cv2.FONT_HERSHEY_PLAIN, text_scale, (0, 255, 0), text_thickness)
             else:
                 timer.toc()
                 online_im = img_info['raw_img']
@@ -242,7 +278,7 @@ def imageflow_demo(predictor, extractor, vis_folder, current_time, args):
         frame_id += 1
 
     if args.save_result:
-        res_file = osp.join(vis_folder, f"{timestamp}.txt")
+        res_file = osp.join(save_folder, f"{video_stem}.txt")
         with open(res_file, 'w') as f:
             f.writelines(results)
         logger.info(f"save results to {res_file}")
@@ -308,14 +344,29 @@ def main(exp, args):
 
     predictor = Predictor(model, exp, trt_file, decoder, args.device, args.fp16)
     current_time = time.localtime()
-    
+
     extractor = FeatureExtractor(
         model_name='osnet_x1_0',
         model_path = 'checkpoints/sports_model.pth.tar-60',
         device='cuda'
-    )   
+    )
 
-    imageflow_demo(predictor, extractor, vis_folder, current_time, args)
+    if osp.isdir(args.path):
+        video_list = get_video_list(args.path)
+        if not video_list:
+            logger.warning(f"No videos found in {args.path}")
+            return
+    else:
+        video_list = [args.path]
+
+    total = len(video_list)
+    for idx, video_path in enumerate(video_list, 1):
+        logger.info(f"[{idx}/{total}] Processing {video_path}")
+        try:
+            imageflow_demo(predictor, extractor, vis_folder, current_time, args, video_path)
+        except Exception as e:
+            logger.exception(f"Failed on {video_path}: {e}")
+            continue
 
 
 if __name__ == "__main__":
