@@ -89,6 +89,7 @@ def make_parser():
     parser.add_argument('--min_box_area', type=float, default=10, help='filter out tiny boxes')
     parser.add_argument("--nms_thres", type=float, default=0.7, help='nms threshold')
     parser.add_argument("--mot20", dest="mot20", default=False, action="store_true", help="test mot20.")
+    parser.add_argument("--no_jersey", dest="no_jersey", default=False, action="store_true", help="disable jersey number matching, use original Deep-EIoU")
 
     # reid args
     parser.add_argument("--with-reid", dest="with_reid", default=False, action="store_true", help="use Re-ID flag.")
@@ -226,7 +227,7 @@ def imageflow_demo(predictor, extractor, vis_folder, current_time, args, video_p
                 cropped_imgs = [frame[max(0,int(y1)):min(height,int(y2)),max(0,int(x1)):min(width,int(x2))] for x1,y1,x2,y2,_,_,_ in det]
                 embs = extractor(cropped_imgs)
                 embs = embs.cpu().detach().numpy()
-                online_targets = tracker.update(det, embs, frame_img=frame)
+                online_targets = tracker.update(det, embs, frame_img=(None if args.no_jersey else frame))
                 online_tlwhs = []
                 online_ids = []
                 online_scores = []

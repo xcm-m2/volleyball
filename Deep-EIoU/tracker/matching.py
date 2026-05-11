@@ -84,9 +84,9 @@ def number_penalty_matrix(tracks, detections, lambda_num=1.0, eiou_dists=None):
     时，说明空间匹配极稳定，将号码影响缩小 50%，避免干扰正确跟踪。
     """
     cost = np.zeros((len(tracks), len(detections)), dtype=np.float32)
-    SOFT_THRESH = 0.7
+    SOFT_THRESH = 0.5
     MAX_CONF    = 0.995   # 归一化上限（达到最大 reward/penalty）
-    MAX_REWARD  = 0.3
+    MAX_REWARD  = 0.5
     MAX_PENALTY = 0.5
     scale = MAX_CONF - SOFT_THRESH  # 0.295
     import os
@@ -112,12 +112,6 @@ def number_penalty_matrix(tracks, detections, lambda_num=1.0, eiou_dists=None):
                 delta = -w * MAX_REWARD
             else:
                 delta = w * MAX_PENALTY
-
-            # Strategy 1: EIoU 很高时（空间稳定），缩小号码影响
-            if eiou_dists is not None:
-                eiou_cost = eiou_dists[i, j]   # 1 - EIoU
-                if eiou_cost < 0.4:             # EIoU > 0.6，跟踪极稳定
-                    delta *= 0.5
 
             cost[i, j] = delta
 

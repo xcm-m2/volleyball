@@ -57,7 +57,6 @@ def run_one(idx):
         "-c", CKPT,
         "--path", video_path,
         "--save_result", "True",
-        "--with-reid",
         "--fp16", "--fuse",
         "-expn", expn,
     ]

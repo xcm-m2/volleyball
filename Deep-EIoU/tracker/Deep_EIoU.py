@@ -8,6 +8,144 @@ from tracker.kalman_filter import KalmanFilter
 from collections import defaultdict
 
 
+def _write_match_log(frame_id, iteration, tracks, detections, u_track,
+                     matches, ious_dists, num_dists, dists_final, save_root=None):
+    """将每帧每条轨迹的号码绑定、EIoU、num_dist、final_dist 追加写入 txt 日志。
+    列: frame,iter,track_id,track_jersey,det_jersey,eiou_dist,num_dist,final_dist
+    未匹配的轨迹也会记录，dist 字段填 None。
+    """
+    import os
+
+    log_dir = save_root or '/tmp/deep_eiou_debug'
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, 'match_number_log.csv')
+
+    write_header = not os.path.exists(log_path)
+    matched_tidx = {int(t): int(d) for t, d in matches} if len(matches) else {}
+
+    lines = []
+    if write_header:
+        lines.append('frame,iter,track_id,track_jersey,det_jersey,eiou_dist,num_dist,final_dist')
+
+    for t_idx, track in enumerate(tracks):
+        t_jersey = getattr(track, 'jersey_number', None)
+        d_idx = matched_tidx.get(t_idx)
+        if d_idx is not None:
+            det = detections[d_idx]
+            d_jersey  = getattr(det, 'jersey_number', None)
+            eiou_d    = float(ious_dists[t_idx, d_idx])
+            num_d     = float(num_dists[t_idx, d_idx])
+            final_d   = float(dists_final[t_idx, d_idx])
+        else:
+            d_jersey = final_d = eiou_d = num_d = None
+
+        lines.append(
+            f'{frame_id},{iteration},{track.track_id},'
+            f'{t_jersey if t_jersey is not None else ""},'
+            f'{d_jersey if d_jersey is not None else ""},'
+            f'{eiou_d if eiou_d is not None else ""},'
+            f'{num_d if num_d is not None else ""},'
+            f'{final_d if final_d is not None else ""}'
+        )
+
+    with open(log_path, 'a') as f:
+        f.write(chr(10).join(lines) + chr(10))
+
+
+def _save_changed_matches(frame_img, frame_id, tracks, detections,
+                          ious_dists, dists_final,
+                          match_thresh, save_root=None):
+    """保存因号码代价导致匹配发生变化的帧。
+    对比纯 EIoU 匹配 vs 最终匹配（EIoU+emb+num）。
+    橙框=上一帧位置, 蓝框=EIoU匹配, 绿框=Final匹配, 并显示各自 distance。
+    """
+    import cv2, os
+    import numpy as _np
+    from tracker import matching as _matching
+
+    eiou_matches,  _, _ = _matching.linear_assignment(ious_dists.copy(),  thresh=match_thresh)
+    final_matches, _, _ = _matching.linear_assignment(dists_final.copy(), thresh=match_thresh)
+
+    eiou_t2d  = {int(t): int(d) for t, d in eiou_matches}  if len(eiou_matches)  else {}
+    final_t2d = {int(t): int(d) for t, d in final_matches} if len(final_matches) else {}
+
+    all_tidx = set(eiou_t2d) | set(final_t2d)
+    changed = [
+        (t, eiou_t2d.get(t), final_t2d.get(t))
+        for t in all_tidx
+        if eiou_t2d.get(t) != final_t2d.get(t)
+    ]
+
+    if not changed:
+        return
+
+    save_dir = os.path.join(save_root or '/tmp/deep_eiou_debug', 'match_changes')
+    os.makedirs(save_dir, exist_ok=True)
+
+    H, W = frame_img.shape[:2]
+
+    def tlwh_to_xyxy(tlwh):
+        x1, y1, w, h = tlwh
+        return int(x1), int(y1), int(x1 + w), int(y1 + h)
+
+    def put_label(img, text, x, y, color, scale=0.5, thick=2):
+        cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 2)
+        cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick)
+
+    ORANGE = (0, 140, 255)
+    BLUE   = (255, 100, 0)
+    GREEN  = (0, 200, 0)
+
+    for t_idx, d_eiou, d_final in changed:
+        vis = frame_img.copy()
+        track  = tracks[t_idx]
+        t_num  = getattr(track, 'jersey_number', None)
+        t_label = f'T{track.track_id}#{t_num if t_num is not None else "?"}'
+
+        # ── 橙框：上一帧位置 ──
+        lx1, ly1, lx2, ly2 = tlwh_to_xyxy(track.last_tlwh)
+        cv2.rectangle(vis, (lx1, ly1), (lx2, ly2), ORANGE, 3)
+        put_label(vis, t_label, lx1, max(ly1 - 8, 12), ORANGE, scale=0.55)
+
+        # ── 蓝框：EIoU 匹配 ──
+        if d_eiou is not None:
+            det = detections[d_eiou]
+            ex1, ey1, ex2, ey2 = map(int, det.tlbr)
+            d_num_str = getattr(det, 'jersey_number', None) or '?'
+            eiou_d    = float(ious_dists[t_idx, d_eiou])
+            cv2.rectangle(vis, (ex1, ey1), (ex2, ey2), BLUE, 3)
+            put_label(vis, f'EIoU#{d_num_str} d={eiou_d:.3f}',
+                      ex1, min(ey2 + 18, H - 5), BLUE)
+        else:
+            put_label(vis, f'{t_label}: no EIoU match',
+                      lx1, max(ly1 - 25, 12), BLUE)
+
+        # ── 绿框：Final 匹配 ──
+        if d_final is not None:
+            det = detections[d_final]
+            fx1, fy1, fx2, fy2 = map(int, det.tlbr)
+            d_num_str  = getattr(det, 'jersey_number', None) or '?'
+            final_d    = float(dists_final[t_idx, d_final])
+            eiou_d_ref = float(ious_dists[t_idx, d_final])
+            cv2.rectangle(vis, (fx1, fy1), (fx2, fy2), GREEN, 3)
+            put_label(vis, f'Final#{d_num_str} d={final_d:.3f}(eiou={eiou_d_ref:.3f})',
+                      fx1, min(fy2 + 36, H - 5), GREEN)
+        else:
+            put_label(vis, f'{t_label}: unmatched after num',
+                      lx1, max(ly1 - 40, 12), GREEN)
+
+        save_path = os.path.join(save_dir, f'frame_{frame_id:04d}_T{track.track_id}.jpg')
+        v = 0
+        while os.path.exists(save_path):
+            v += 1
+            save_path = os.path.join(save_dir, f'frame_{frame_id:04d}_T{track.track_id}_v{v}.jpg')
+        cv2.imwrite(save_path, vis)
+        print(f'[match_change] frame {frame_id} T{track.track_id}: {save_path}')
+
+
+JERSEY_VOTE_DECAY = 0.95
+JERSEY_MIN_CONF = 0.5  # 低于此置信度的 OCR 结果不进入投票
+
 class STrack(BaseTrack):
     shared_kalman = KalmanFilter()
 
@@ -54,6 +192,8 @@ class STrack(BaseTrack):
         """置信度加权投票，更新当前 jersey_number。"""
         if num is None or conf is None or conf <= 0:
             return
+        for k in self.number_votes:
+            self.number_votes[k] *= JERSEY_VOTE_DECAY
         self.number_votes[num] = self.number_votes.get(num, 0.0) + float(conf)
         best_num, best_conf = max(self.number_votes.items(), key=lambda kv: kv[1])
         self.jersey_number = best_num
@@ -320,7 +460,7 @@ class Deep_EIoU(object):
         if frame_img is not None and len(detections) > 0:
             from tracker.number_pipeline import recognize_number_v2, save_intermediate
             save_root = getattr(self, 'save_root', None)
-            for det in detections:
+            for det_idx, det in enumerate(detections):
                 try:
                     res = recognize_number_v2(frame_img, det.tlwh, self.frame_id,
                                               save_root=save_root)
@@ -334,8 +474,17 @@ class Deep_EIoU(object):
                     det.jersey_number = text
                     det.conf = float(conf)
                 # 如需保存中间可视化，取消下面注释（track_id 此时还没有，用 'det' 占位）
-                # if save_root is not None and intermediate is not None:
-                #     save_intermediate(intermediate, 'det', self.frame_id, save_root)
+                if save_root is not None and intermediate is not None:
+                    save_intermediate(intermediate, 'det', self.frame_id, save_root, det_idx=det_idx)
+
+        # 同帧重复号码清除（简单：清除所有）
+        _det_nums = [getattr(d, "jersey_number", None) for d in detections]
+        _dup_nums = {n for n in _det_nums if n is not None and _det_nums.count(n) > 1}
+        if _dup_nums:
+            for _d in detections:
+                if getattr(_d, "jersey_number", None) in _dup_nums:
+                    _d.jersey_number = None
+                    _d.conf = 0.0
 
         ''' Add newly detected tracklets to tracked_stracks'''
         unconfirmed = []
@@ -351,7 +500,7 @@ class Deep_EIoU(object):
 
         # Associate with high score detection boxes
         num_iteration = 2
-        init_expand_scale = 0.7
+        init_expand_scale = 0.6
         expand_scale_step = 0.1
 
         for iteration in range(num_iteration):
@@ -375,7 +524,27 @@ class Deep_EIoU(object):
                                                       eiou_dists=ious_dists)
             dists = dists + num_dists
 
+            # 当号码代价矩阵非零时，对比 EIoU-only vs Final 匹配差异并保存变化帧
+            if frame_img is not None and np.any(num_dists != 0) and len(strack_pool) and len(detections):
+                _save_changed_matches(
+                    frame_img, self.frame_id,
+                    strack_pool, detections,
+                    ious_dists,
+                    dists,
+                    match_thresh=self.args.match_thresh,
+                    save_root=getattr(self, 'save_root', None)
+                )
+
             matches, u_track, u_detection = matching.linear_assignment(dists, thresh=self.args.match_thresh)
+
+            # 写入每帧轨迹匹配日志
+            if len(strack_pool) and getattr(self, 'save_root', None):
+                _write_match_log(
+                    self.frame_id, iteration,
+                    strack_pool, detections, u_track,
+                    matches, ious_dists, num_dists, dists,
+                    save_root=self.save_root
+                )
 
             for itracked, idet in matches:
                 track = strack_pool[itracked]
@@ -448,6 +617,13 @@ class Deep_EIoU(object):
         else:
             dists = ious_dists
 
+        # 给 unconfirmed 匹配也加号码代价
+        if len(unconfirmed) and len(detections):
+            num_dists_uc = matching.number_penalty_matrix(unconfirmed, detections,
+                                                          lambda_num=1.0,
+                                                          eiou_dists=ious_dists)
+            dists = dists + num_dists_uc
+
         matches, u_unconfirmed, u_detection = matching.linear_assignment(dists, thresh=0.7)
         for itracked, idet in matches:
             unconfirmed[itracked].update(detections[idet], self.frame_id)
@@ -456,6 +632,50 @@ class Deep_EIoU(object):
             track = unconfirmed[it]
             track.mark_removed()
             removed_stracks.append(track)
+
+        """ Step 3.5: 号码 re-id —— 用 jersey_number 把 lost track 找回来 """
+        if len(u_detection):
+            _det_jns = [(i, getattr(detections[i], 'jersey_number', None), getattr(detections[i], 'conf', 0.0)) for i in u_detection]
+            _lt_jns  = [(t.track_id, t.jersey_number, t.number_conf, self.frame_id - t.end_frame) for t in self.lost_stracks if t.jersey_number is not None]
+            if _lt_jns or any(jn is not None for _,jn,_ in _det_jns):
+                print(f"[reid_diag] frame {self.frame_id}: u_dets={_det_jns}, lost_tracks_with_num={_lt_jns}")
+        # 对于剩下的未匹配高分检测，如果有强号码，且某 lost track 有相同号码，则 re-activate
+        NUM_REID_MIN_DET_CONF   = 0.5   # det OCR 至少 0.5
+        NUM_REID_MIN_TRACK_CONF = 0.3   # track 累积置信度至少 0.3
+        if len(u_detection) and len(self.lost_stracks):
+            _used_lost = set()
+            _matched_det_ids = set()
+            for _det_idx in u_detection:
+                _det = detections[_det_idx]
+                _d_num  = getattr(_det, 'jersey_number', None)
+                _d_conf = getattr(_det, 'conf', 0.0) or 0.0
+                if _d_num is None or _d_conf < NUM_REID_MIN_DET_CONF:
+                    continue
+                # 找匹配号码的 lost track（time_since_lost 在 buffer 内）
+                _best_lt, _best_score = None, -1.0
+                for _lt_idx, _lt in enumerate(self.lost_stracks):
+                    if _lt_idx in _used_lost:
+                        continue
+                    if getattr(_lt, 'jersey_number', None) != _d_num:
+                        continue
+                    if getattr(_lt, 'number_conf', 0.0) < NUM_REID_MIN_TRACK_CONF:
+                        continue
+                    if self.frame_id - _lt.end_frame > self.max_time_lost:
+                        continue
+                    # 用 number_conf 当 score 选最佳
+                    if _lt.number_conf > _best_score:
+                        _best_score = _lt.number_conf
+                        _best_lt = _lt_idx
+                if _best_lt is not None:
+                    _lt = self.lost_stracks[_best_lt]
+                    _lt.re_activate(_det, self.frame_id, new_id=False)
+                    refind_stracks.append(_lt)
+                    _used_lost.add(_best_lt)
+                    _matched_det_ids.add(_det_idx)
+                    print(f"[num_reid] frame {self.frame_id}: det #{_d_num} -> track T{_lt.track_id} (lost {self.frame_id - _lt.end_frame}f)")
+            # 从 u_detection 移除已匹配的
+            if _matched_det_ids:
+                u_detection = [i for i in u_detection if i not in _matched_det_ids]
 
         """ Step 4: Init new stracks"""
         for inew in u_detection:

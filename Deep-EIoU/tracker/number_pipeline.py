@@ -129,13 +129,13 @@ def check_readability(keypoints, bbox_width, bbox):
     # if R_wrist_conf < 0.75:
     #     return False, 0.0, f"wrist_conf={R_wrist_conf:.2f}<0.75"  # ← 加原因
 
-    # NOSE = 0
-    # nose = keypoints[NOSE]
-    # if nose[2] > 0.3:
-    #     bbox_y, bbox_h = bbox[1], bbox[3]
-    #     head_rel_y = (nose[1] - bbox_y) / bbox_h
-    #     if 0.3 < head_rel_y < 0.7:
-    #         return False, 0.0, f"nose_rel_y={head_rel_y:.2f} in (0.3,0.7)"  # ← 加原因
+    NOSE = 0
+    nose = keypoints[NOSE]
+    if nose[2] > 0.3:
+        bbox_y, bbox_h = bbox[1], bbox[3]
+        head_rel_y = (nose[1] - bbox_y) / bbox_h
+        if 0.3 < head_rel_y < 0.7:
+            return False, 0.0, f"nose_rel_y={head_rel_y:.2f} in (0.3,0.7)"  # ← 加原因
 
     return True, 1.0, "ok"
 
@@ -275,10 +275,11 @@ def recognize_number_v2(img, person_box, frame_id, save_root=None):
     return text, conf, intermediate
 
 ## 保存号码识别过程图片
-def save_intermediate(intermediate, track_id, frame_id, save_root):
+def save_intermediate(intermediate, track_id, frame_id, save_root, det_idx=None):
     if intermediate is None:
         return
     os.makedirs(save_root, exist_ok=True)
+    id_str = f"{track_id}_{det_idx}" if det_idx is not None else str(track_id)
 
     if intermediate.get('readability_vis') is not None:
         d = os.path.join(save_root, "readability", str(track_id))
@@ -291,17 +292,17 @@ def save_intermediate(intermediate, track_id, frame_id, save_root):
             suffix = "readable"
         else:
             suffix = f"unreadable_{safe_reason}"
-        cv2.imwrite(os.path.join(d, f"frame{frame_id}_{suffix}.jpg"), intermediate['readability_vis'])
+        cv2.imwrite(os.path.join(d, f"frame{frame_id}_{id_str}_{suffix}.jpg"), intermediate['readability_vis'])
         
     if intermediate.get('back_img') is not None:
         d = os.path.join(save_root, "back", str(track_id))
         os.makedirs(d, exist_ok=True)
-        cv2.imwrite(os.path.join(d, f"frame{frame_id}_back.jpg"), intermediate['back_img'])
+        cv2.imwrite(os.path.join(d, f"frame{frame_id}_{id_str}_back.jpg"), intermediate['back_img'])
 
     if intermediate.get('number_img') is not None and intermediate.get('number_text') is not None:
         d = os.path.join(save_root, "number", str(track_id))
         os.makedirs(d, exist_ok=True)
-        cv2.imwrite(os.path.join(d, f"frame{frame_id}_number_{intermediate['number_text']}_{intermediate['number_conf']:.4f}.jpg"), intermediate['number_img'])
+        cv2.imwrite(os.path.join(d, f"frame{frame_id}_{id_str}_number_{intermediate['number_text']}_{intermediate['number_conf']:.4f}.jpg"), intermediate['number_img'])
 
 def visualize_readability_simple(img, keypoints, is_readable, readability_score,reason=""):
     """
