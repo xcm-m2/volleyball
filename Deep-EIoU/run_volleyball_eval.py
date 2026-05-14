@@ -46,9 +46,23 @@ def prepare_gt(seq_name, annot_src):
     os.makedirs(gt_dir, exist_ok=True)
     dst_path = os.path.join(gt_dir, "gt.txt")
 
+    # 探测源文件格式: 看首条记录的 frame_id
+    src_already_5fps = False
+    with open(annot_src) as f:
+        for raw in f:
+            row = strip_linenum(raw)
+            if not row:
+                continue
+            try:
+                first_fid = int(row.split(',')[0])
+                src_already_5fps = (first_fid == 1)
+                break
+            except ValueError:
+                continue
+
     max_frame = 0
     lines_out = []
-    seen = set()   # (frame_id, track_id) 去重
+    seen = set()
     dup_count = 0
     with open(annot_src) as f:
         for raw in f:
@@ -61,8 +75,13 @@ def prepare_gt(seq_name, annot_src):
                 tid = int(parts[1])
             except (ValueError, IndexError):
                 continue
-            # 原始标注 0-indexed，TrackEval 要求 1-indexed
-            new_fid = fid + 1
+            # 自动检测格式: 0-indexed 30fps 需降采样; 1-indexed 5fps 已是目标格式
+            if src_already_5fps:
+                new_fid = fid
+            else:
+                if fid % STRIDE != 0:
+                    continue
+                new_fid = fid // STRIDE + 1
             key = (new_fid, tid)
             if key in seen:
                 dup_count += 1
@@ -126,10 +145,21 @@ def find_latest_tracker_txt(video_name):
     return max(candidates, key=os.path.getmtime)
 
 
-def process_tracker_output(src_path, dst_path):
-    """降采样 30→5fps，帧号从 0-indexed 转为 1-indexed。"""
+def read_seqlen(seq_name):
+    info = os.path.join(GT_DST, seq_name, "seqinfo.ini")
+    if not os.path.exists(info):
+        return None
+    for ln in open(info):
+        if ln.startswith('seqLength='):
+            return int(ln.split('=')[1].strip())
+    return None
+
+
+def process_tracker_output(src_path, dst_path, seq_name=None):
+    """降采样 30→5fps，帧号从 0-indexed 转为 1-indexed。Clips OOR frames."""
     os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-    count = 0
+    max_frame = read_seqlen(seq_name) if seq_name else None
+    count = 0; clipped = 0
     with open(src_path) as fin, open(dst_path, 'w') as fout:
         for raw in fin:
             raw = raw.strip()
@@ -143,12 +173,17 @@ def process_tracker_output(src_path, dst_path):
             if frame_id % STRIDE != 0:
                 continue
             new_frame = frame_id // STRIDE + 1
+            if max_frame and new_frame > max_frame:
+                clipped += 1
+                continue
             parts[0] = str(new_frame)
             fout.write(','.join(parts) + '\n')
             count += 1
-    print(f"  tracker: {dst_path}  ({count} rows)")
+    msg = f'  tracker: {dst_path}  ({count} rows)'
+    if clipped:
+        msg += f' (clipped {clipped} OOR)'
+    print(msg)
     return count
-
 
 # ============== 主流程 ==============
 
@@ -190,7 +225,7 @@ def main():
             print(f"  [skip] 找不到 tracker 输出: {seq}（先跑 run_volleyball_batch.py）")
             continue
         dst = os.path.join(TRACKER_DST, f"{seq}.txt")
-        process_tracker_output(src, dst)
+        process_tracker_output(src, dst, seq_name=seq)
         ok_tracker.append(seq)
 
     if not ok_tracker:

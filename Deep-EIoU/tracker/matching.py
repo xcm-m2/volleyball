@@ -84,18 +84,37 @@ def number_penalty_matrix(tracks, detections, lambda_num=1.0, eiou_dists=None):
     时，说明空间匹配极稳定，将号码影响缩小 50%，避免干扰正确跟踪。
     """
     cost = np.zeros((len(tracks), len(detections)), dtype=np.float32)
+    import os as _os_match
+    if _os_match.environ.get('JERSEY_MATCHING_OFF', '0') == '1':
+        return cost
     SOFT_THRESH = 0.5
     MAX_CONF    = 0.995   # 归一化上限（达到最大 reward/penalty）
     MAX_REWARD  = 0.5
-    MAX_PENALTY = 0.5
+    MAX_PENALTY = 0.25
     scale = MAX_CONF - SOFT_THRESH  # 0.295
     import os
     valid_numbers_str = os.environ.get('VALID_NUMBERS', '1,"1"')
     valid_numbers = eval('{' + valid_numbers_str + '}')
 
+    # v10: 统计每个球衣号在当前帧活跃 track 中出现次数
+    # 同一号码出现在 2+ tracks（两队同号）时，该号码不可靠，跳过代价
+    jersey_count = {}
+    for t in tracks:
+        num = getattr(t, 'jersey_number', None)
+        if num is not None:
+            jersey_count[num] = jersey_count.get(num, 0) + 1
+    non_unique = {num for num, cnt in jersey_count.items() if cnt >= 2}
+
     for i, track in enumerate(tracks):
         t_num = getattr(track, 'jersey_number', None)
         if t_num is None:
+            continue
+        # v10: 当前 track 的号码在场上不唯一，跳过
+        if t_num in non_unique:
+            continue
+        # v11: track 号码置信度太低（积累不足 ~3 次高质量读数），跳过
+        t_conf_acc = getattr(track, 'number_conf', 0.0) or 0.0
+        if t_conf_acc < 1.5:
             continue
         for j, det in enumerate(detections):
             d_num  = getattr(det, 'jersey_number', None)
@@ -107,6 +126,10 @@ def number_penalty_matrix(tracks, detections, lambda_num=1.0, eiou_dists=None):
                 continue
             # 软置信度权重，clamp 到 [0, 1]
             w = min((d_conf - SOFT_THRESH) / scale, 1.0)
+
+            # v6: spatial 好时跳过号码（baseline 已经足够准）
+            if eiou_dists is not None and eiou_dists[i, j] < 0.3:
+                continue
 
             if t_num == d_num:
                 delta = -w * MAX_REWARD

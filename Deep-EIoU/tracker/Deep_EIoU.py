@@ -144,7 +144,6 @@ def _save_changed_matches(frame_img, frame_id, tracks, detections,
 
 
 JERSEY_VOTE_DECAY = 0.95
-JERSEY_MIN_CONF = 0.5  # 低于此置信度的 OCR 结果不进入投票
 
 class STrack(BaseTrack):
     shared_kalman = KalmanFilter()
@@ -189,8 +188,10 @@ class STrack(BaseTrack):
         self.smooth_feat /= np.linalg.norm(self.smooth_feat)
 
     def merge_jersey(self, num, conf):
-        """置信度加权投票，更新当前 jersey_number。"""
+        """置信度加权投票，更新当前 jersey_number。v8: 低质 OCR (conf<0.5) 不入池"""
         if num is None or conf is None or conf <= 0:
+            return
+        if float(conf) < 0.5:
             return
         for k in self.number_votes:
             self.number_votes[k] *= JERSEY_VOTE_DECAY
@@ -253,7 +254,7 @@ class STrack(BaseTrack):
         self.start_frame = frame_id
 
         # 把首帧 OCR 结果计入投票
-        self.merge_jersey(self.jersey_number, self.conf)
+        self.merge_jersey(self.jersey_number, getattr(self, 'jersey_conf', None) or self.conf)
 
     def re_activate(self, new_track, frame_id, new_id=False):
 
@@ -273,7 +274,7 @@ class STrack(BaseTrack):
         self.score = new_track.score
 
         self.merge_jersey(getattr(new_track, 'jersey_number', None),
-                          getattr(new_track, 'conf', 0.0))
+                          getattr(new_track, 'jersey_conf', None) or getattr(new_track, 'conf', 0.0))
 
     def update(self, new_track, frame_id):
         """
@@ -301,7 +302,7 @@ class STrack(BaseTrack):
         self.score = new_track.score
 
         self.merge_jersey(getattr(new_track, 'jersey_number', None),
-                          getattr(new_track, 'conf', 0.0))
+                          getattr(new_track, 'jersey_conf', None) or getattr(new_track, 'conf', 0.0))
 
     @property
     def tlwh(self):
@@ -472,19 +473,40 @@ class Deep_EIoU(object):
                 text, conf, intermediate = res
                 if text is not None and conf is not None:
                     det.jersey_number = text
-                    det.conf = float(conf)
+                    import os as _os_oc
+                    if _os_oc.environ.get('JERSEY_MATCHING_OFF', '0') == '1':
+                        det.jersey_conf = float(conf)
+                    else:
+                        det.conf = float(conf)
                 # 如需保存中间可视化，取消下面注释（track_id 此时还没有，用 'det' 占位）
                 if save_root is not None and intermediate is not None:
                     save_intermediate(intermediate, 'det', self.frame_id, save_root, det_idx=det_idx)
 
-        # 同帧重复号码清除（简单：清除所有）
+        # === Fix A: VALID_NUMBERS 校验 ===
+        import os as _os_vn
+        _match_off_a = _os_vn.environ.get('JERSEY_MATCHING_OFF', '0') == '1'
+        _valid_str = _os_vn.environ.get('VALID_NUMBERS', '')
+        if _valid_str:
+            try:
+                _valid_set = eval('{' + _valid_str + '}')
+            except Exception:
+                _valid_set = set()
+            for _d in detections:
+                _dn = getattr(_d, 'jersey_number', None)
+                if _dn is not None and _dn not in _valid_set:
+                    _d.jersey_number = None
+                    if not _match_off_a:
+                        _d.conf = 0.0
+
+        # 同帧重复号码清除
         _det_nums = [getattr(d, "jersey_number", None) for d in detections]
         _dup_nums = {n for n in _det_nums if n is not None and _det_nums.count(n) > 1}
         if _dup_nums:
             for _d in detections:
                 if getattr(_d, "jersey_number", None) in _dup_nums:
                     _d.jersey_number = None
-                    _d.conf = 0.0
+                    if not _match_off_a:
+                        _d.conf = 0.0
 
         ''' Add newly detected tracklets to tracked_stracks'''
         unconfirmed = []
@@ -497,6 +519,20 @@ class Deep_EIoU(object):
 
         ''' Step 2: First association, with high score detection boxes'''
         strack_pool = joint_stracks(tracked_stracks, self.lost_stracks)
+
+        # === Fix B: Track-level 号码重复 - 保留 number_conf 最高 ===
+        _suppressed_jn = []
+        _by_num = {}
+        for _t in strack_pool:
+            _jn = getattr(_t, "jersey_number", None)
+            if _jn is None: continue
+            _by_num.setdefault(_jn, []).append(_t)
+        for _jn, _ts in _by_num.items():
+            if len(_ts) > 1:
+                _ts.sort(key=lambda t: getattr(t, "number_conf", 0.0), reverse=True)
+                for _t in _ts[1:]:
+                    _suppressed_jn.append((_t, _t.jersey_number))
+                    _t.jersey_number = None
 
         # Associate with high score detection boxes
         num_iteration = 2
@@ -559,6 +595,10 @@ class Deep_EIoU(object):
             strack_pool = [strack_pool[i] for i in u_track if strack_pool[i].state == TrackState.Tracked]
             detections = [detections[i] for i in u_detection]
 
+                # Fix B 恢复
+        for _t, _orig in _suppressed_jn:
+            _t.jersey_number = _orig
+
         ''' Step 3: Second association, with low score detection boxes'''
         if len(scores):
             inds_high = scores < self.args.track_high_thresh
@@ -617,13 +657,6 @@ class Deep_EIoU(object):
         else:
             dists = ious_dists
 
-        # 给 unconfirmed 匹配也加号码代价
-        if len(unconfirmed) and len(detections):
-            num_dists_uc = matching.number_penalty_matrix(unconfirmed, detections,
-                                                          lambda_num=1.0,
-                                                          eiou_dists=ious_dists)
-            dists = dists + num_dists_uc
-
         matches, u_unconfirmed, u_detection = matching.linear_assignment(dists, thresh=0.7)
         for itracked, idet in matches:
             unconfirmed[itracked].update(detections[idet], self.frame_id)
@@ -632,50 +665,6 @@ class Deep_EIoU(object):
             track = unconfirmed[it]
             track.mark_removed()
             removed_stracks.append(track)
-
-        """ Step 3.5: 号码 re-id —— 用 jersey_number 把 lost track 找回来 """
-        if len(u_detection):
-            _det_jns = [(i, getattr(detections[i], 'jersey_number', None), getattr(detections[i], 'conf', 0.0)) for i in u_detection]
-            _lt_jns  = [(t.track_id, t.jersey_number, t.number_conf, self.frame_id - t.end_frame) for t in self.lost_stracks if t.jersey_number is not None]
-            if _lt_jns or any(jn is not None for _,jn,_ in _det_jns):
-                print(f"[reid_diag] frame {self.frame_id}: u_dets={_det_jns}, lost_tracks_with_num={_lt_jns}")
-        # 对于剩下的未匹配高分检测，如果有强号码，且某 lost track 有相同号码，则 re-activate
-        NUM_REID_MIN_DET_CONF   = 0.5   # det OCR 至少 0.5
-        NUM_REID_MIN_TRACK_CONF = 0.3   # track 累积置信度至少 0.3
-        if len(u_detection) and len(self.lost_stracks):
-            _used_lost = set()
-            _matched_det_ids = set()
-            for _det_idx in u_detection:
-                _det = detections[_det_idx]
-                _d_num  = getattr(_det, 'jersey_number', None)
-                _d_conf = getattr(_det, 'conf', 0.0) or 0.0
-                if _d_num is None or _d_conf < NUM_REID_MIN_DET_CONF:
-                    continue
-                # 找匹配号码的 lost track（time_since_lost 在 buffer 内）
-                _best_lt, _best_score = None, -1.0
-                for _lt_idx, _lt in enumerate(self.lost_stracks):
-                    if _lt_idx in _used_lost:
-                        continue
-                    if getattr(_lt, 'jersey_number', None) != _d_num:
-                        continue
-                    if getattr(_lt, 'number_conf', 0.0) < NUM_REID_MIN_TRACK_CONF:
-                        continue
-                    if self.frame_id - _lt.end_frame > self.max_time_lost:
-                        continue
-                    # 用 number_conf 当 score 选最佳
-                    if _lt.number_conf > _best_score:
-                        _best_score = _lt.number_conf
-                        _best_lt = _lt_idx
-                if _best_lt is not None:
-                    _lt = self.lost_stracks[_best_lt]
-                    _lt.re_activate(_det, self.frame_id, new_id=False)
-                    refind_stracks.append(_lt)
-                    _used_lost.add(_best_lt)
-                    _matched_det_ids.add(_det_idx)
-                    print(f"[num_reid] frame {self.frame_id}: det #{_d_num} -> track T{_lt.track_id} (lost {self.frame_id - _lt.end_frame}f)")
-            # 从 u_detection 移除已匹配的
-            if _matched_det_ids:
-                u_detection = [i for i in u_detection if i not in _matched_det_ids]
 
         """ Step 4: Init new stracks"""
         for inew in u_detection:

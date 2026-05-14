@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import os.path as osp
 import numpy as np
@@ -212,6 +213,7 @@ def imageflow_demo(predictor, extractor, vis_folder, current_time, args, video_p
     timer = Timer()
     frame_id = 0
     results = []
+    track_jersey_log = {}  # tid -> list[(frame_id, jersey, number_conf)]
     while True:
         if frame_id % 30 == 0:
             logger.info('Processing frame {} ({:.2f} fps)'.format(frame_id, 1. / max(1e-5, timer.average_time)))
@@ -251,6 +253,7 @@ def imageflow_demo(predictor, extractor, vis_folder, current_time, args, video_p
                 for t in online_targets:
                     if t.jersey_number is not None:
                         id_number_map.append((t.track_id, t.jersey_number))
+                        track_jersey_log.setdefault(int(t.track_id), []).append((int(frame_id), str(t.jersey_number), float(getattr(t, 'number_conf', 0.0))))
 
                 id_number_map.sort(key=lambda x: x[0])
 
@@ -283,6 +286,10 @@ def imageflow_demo(predictor, extractor, vis_folder, current_time, args, video_p
         with open(res_file, 'w') as f:
             f.writelines(results)
         logger.info(f"save results to {res_file}")
+        jersey_file = osp.join(save_folder, f"{video_stem}_jersey.json")
+        with open(jersey_file, 'w') as jf:
+            json.dump(track_jersey_log, jf)
+        logger.info(f"save jersey log to {jersey_file}")
 
 
 def main(exp, args):
