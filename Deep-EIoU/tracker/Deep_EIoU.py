@@ -429,6 +429,33 @@ class Deep_EIoU(object):
             lowest_inds = scores > self.track_low_thresh
             bboxes = bboxes[lowest_inds]
             scores = scores[lowest_inds]
+            if self.args.with_reid:
+                embedding = embedding[lowest_inds]
+
+            # === Court-aware noise filter (Phase 1) ===
+            # 过滤非球员检测（教练/裁判/观众/线判），降低 ID 分裂和误关联。
+            # 启用：COURT_FILTER_ON=1；阈值默认从 99 视频 GT bbox y∈[396,870] 反推。
+            import os as _os_cf
+            if _os_cf.environ.get('COURT_FILTER_ON', '0') == '1' and len(bboxes) > 0:
+                import numpy as _np_cf
+                _ymin = float(_os_cf.environ.get('COURT_Y_MIN', '350'))
+                _ymax = float(_os_cf.environ.get('COURT_Y_MAX', '950'))
+                _hmin = float(_os_cf.environ.get('COURT_H_MIN', '50'))
+                _hmax = float(_os_cf.environ.get('COURT_H_MAX', '350'))
+                _armin = float(_os_cf.environ.get('COURT_AR_MIN', '0.2'))
+                _armax = float(_os_cf.environ.get('COURT_AR_MAX', '1.2'))
+                _bb = _np_cf.asarray(bboxes)
+                _cy = (_bb[:, 1] + _bb[:, 3]) * 0.5
+                _h = _bb[:, 3] - _bb[:, 1]
+                _w = _bb[:, 2] - _bb[:, 0]
+                _ar = _w / _np_cf.maximum(_h, 1.0)
+                _court_mask = ((_cy >= _ymin) & (_cy <= _ymax) &
+                               (_h >= _hmin) & (_h <= _hmax) &
+                               (_ar >= _armin) & (_ar <= _armax))
+                bboxes = bboxes[_court_mask]
+                scores = scores[_court_mask]
+                if self.args.with_reid:
+                    embedding = embedding[_court_mask]
 
             # Find high threshold detections
             remain_inds = scores > self.args.track_high_thresh
@@ -436,7 +463,6 @@ class Deep_EIoU(object):
             scores_keep = scores[remain_inds]
 
             if self.args.with_reid:
-                embedding = embedding[lowest_inds]
                 features_keep = embedding[remain_inds]
 
         else:

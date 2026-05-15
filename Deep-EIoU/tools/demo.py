@@ -282,6 +282,17 @@ def imageflow_demo(predictor, extractor, vis_folder, current_time, args, video_p
         frame_id += 1
 
     if args.save_result:
+        # === Phase 2: 号码引导的 ID 合并 ===
+        try:
+            from tracker.id_merge import merge_tracks_by_jersey
+            results, merge_events = merge_tracks_by_jersey(results, track_jersey_log)
+            if merge_events:
+                merged_n = sum(1 for e in merge_events if e[3].startswith('merge'))
+                logger.info(f"[ID-merge] decisions={len(merge_events)} merged={merged_n}")
+                for ev in merge_events:
+                    logger.info(f"  cand={ev[0]} -> kept={ev[1]} jersey={ev[2]} reason={ev[3]}")
+        except Exception as _e:
+            logger.warning(f"[ID-merge] skipped due to error: {_e}")
         res_file = osp.join(save_folder, f"{video_stem}.txt")
         with open(res_file, 'w') as f:
             f.writelines(results)
